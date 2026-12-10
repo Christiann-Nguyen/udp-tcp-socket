@@ -1,0 +1,4 @@
+{"timestamp_ms":1796900201563,"sender":"Nhu","from_self":false,"kind":"text","text":"hi quan"}
+{"timestamp_ms":1796903680321,"sender":"Nhu","from_self":false,"kind":"file","text":"Received file 'main.rs' (3.3 KB) -> downloads\\main.rs"}
+{"timestamp_ms":1796904025835,"sender":"Nhu","from_self":false,"kind":"text","text":"ls"}
+{"timestamp_ms":1796905049783,"sender":"Nhu","from_self":false,"kind":"file","text":"Received file 'main.rs' (3.4 KB) -> downloads\\Quan_5000\\Nhu\\main.rs"}
