@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 /// Magic bytes identifying LAN Chat binary protocol packets (`"LC"`).
@@ -37,6 +38,9 @@ pub struct AppConfig {
     pub data_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub local_only: bool,
+    pub broadcast_ip: Option<Ipv4Addr>,
+    pub relay_url: Option<String>,
+    pub room: String,
 }
 
 impl Default for AppConfig {
@@ -48,6 +52,9 @@ impl Default for AppConfig {
             data_dir: PathBuf::from("data"),
             downloads_dir: PathBuf::from("downloads"),
             local_only: false,
+            broadcast_ip: None,
+            relay_url: None,
+            room: "default".to_string(),
         }
     }
 }
@@ -90,6 +97,19 @@ impl AppConfig {
                 }
                 "--local" => {
                     config.local_only = true;
+                }
+                "--broadcast" => {
+                    let raw = next_value(args, &mut i, "--broadcast")?;
+                    let ip = raw
+                        .parse::<Ipv4Addr>()
+                        .map_err(|_| format!("Invalid broadcast IPv4: {raw}"))?;
+                    config.broadcast_ip = Some(ip);
+                }
+                "--relay" => {
+                    config.relay_url = Some(next_value(args, &mut i, "--relay")?);
+                }
+                "--room" => {
+                    config.room = next_value(args, &mut i, "--room")?;
                 }
                 flag => return Err(format!("Unknown argument: {flag}")),
             }

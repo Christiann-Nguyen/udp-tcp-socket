@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -12,13 +12,17 @@ use crate::config::FILE_CHUNK_SIZE;
 use crate::crypto::cipher::{RecvCipher, SendCipher};
 use crate::crypto::handshake::{begin_key_exchange, finish_key_exchange, KeyExchangePayload};
 use crate::crypto::identity::{NodeIdentity, TofuStatus, TofuStore};
+use crate::net::transport::{PeerReader, PeerWriter};
+use crate::net::wan::{IncomingWanTunnel, WanHandle};
 use crate::protocol::frame::{TcpFrame, TcpMessage};
-use crate::state::{AppEvent, ChatState, IncomingOutcome, TransferDirection};
+use crate::state::{
+    AppEvent, ChatState, IncomingOutcome, PeerRegistry, PeerSource, TransferDirection,
+};
 use crate::storage::history::sanitize_component;
 use crate::transfer::chunker::{build_manifest, FileManifest, SmartReceiveSession};
 
 struct WriterState {
-    stream: TcpStream,
+    stream: PeerWriter,
     cipher: Option<SendCipher>,
 }
 
@@ -71,13 +75,15 @@ impl ConnectionPool {
     }
 }
 
-/// Manages TCP accepting, per-connection receiver threads, outbound chat, and file transfers.
+/// Manages TCP & WAN tunnel accepting, per-connection receiver threads, chat, and file transfers.
 pub struct TcpChatManager {
     my_name: String,
     my_tcp_port: u16,
     downloads_dir: PathBuf,
     identity: NodeIdentity,
     tofu: Arc<Mutex<TofuStore>>,
+    registry: Arc<Mutex<PeerRegistry>>,
+    wan_handle: Option<WanHandle>,
     pool: ConnectionPool,
     chat_state: Arc<Mutex<ChatState>>,
     event_tx: mpsc::Sender<AppEvent>,
@@ -86,13 +92,17 @@ pub struct TcpChatManager {
 }
 
 impl TcpChatManager {
-    /// Starts the TCP listener and acceptor thread on `0.0.0.0:<tcp_port>`.
+    /// Starts the TCP listener, acceptor thread, and optional WAN tunnel acceptor.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         my_name: String,
         tcp_port: u16,
         downloads_dir: PathBuf,
         identity: NodeIdentity,
         tofu: Arc<Mutex<TofuStore>>,
+        registry: Arc<Mutex<PeerRegistry>>,
+        wan_handle: Option<WanHandle>,
+        wan_incoming_rx: Option<mpsc::Receiver<IncomingWanTunnel>>,
         chat_state: Arc<Mutex<ChatState>>,
         event_tx: mpsc::Sender<AppEvent>,
     ) -> std::io::Result<Self> {
@@ -113,12 +123,27 @@ impl TcpChatManager {
             Arc::clone(&shutdown),
         );
 
+        if let Some(rx) = wan_incoming_rx {
+            spawn_wan_acceptor(
+                rx,
+                downloads_dir.clone(),
+                identity.clone(),
+                Arc::clone(&tofu),
+                pool.clone(),
+                Arc::clone(&chat_state),
+                event_tx.clone(),
+                Arc::clone(&shutdown),
+            );
+        }
+
         Ok(Self {
             my_name,
             my_tcp_port: tcp_port,
             downloads_dir,
             identity,
             tofu,
+            registry,
+            wan_handle,
             pool,
             chat_state,
             event_tx,
@@ -127,24 +152,37 @@ impl TcpChatManager {
         })
     }
 
-    /// Opens an E2EE TCP chat connection to `peer_addr` if one is not already active.
+    fn open_transport_pair(
+        &self,
+        peer_name: &str,
+        peer_addr: SocketAddr,
+    ) -> Result<(PeerReader, PeerWriter), String> {
+        open_transport_pair_with(
+            peer_name,
+            peer_addr,
+            &self.registry,
+            self.wan_handle.as_ref(),
+        )
+    }
+
+    /// Opens an E2EE chat connection (LAN TCP or WAN WebSocket tunnel) if not already active.
     pub fn ensure_connected(&self, peer_name: &str, peer_addr: SocketAddr) -> Result<(), String> {
         if self.pool.get(peer_addr).is_some() {
             return Ok(());
         }
 
-        let mut stream = TcpStream::connect_timeout(&peer_addr, Duration::from_secs(3))
-            .map_err(|e| format!("Cannot connect to {peer_name} ({peer_addr}): {e}"))?;
+        let (mut reader, mut writer_stream) = self.open_transport_pair(peer_name, peer_addr)?;
 
         TcpFrame::new(TcpMessage::Hello {
             name: self.my_name.clone(),
             tcp_port: self.my_tcp_port,
         })
-        .write_to(&mut stream)
+        .write_to(&mut writer_stream)
         .map_err(|e| format!("Handshake failed with {peer_name}: {e}"))?;
 
         let (send_cipher, recv_cipher, tofu_status) = perform_initiator_kex(
-            &mut stream,
+            &mut reader,
+            &mut writer_stream,
             &self.identity,
             &self.tofu,
             &format!("{peer_name}@{peer_addr}"),
@@ -155,9 +193,6 @@ impl TcpChatManager {
             &tofu_status,
         )));
 
-        let writer_stream = stream
-            .try_clone()
-            .map_err(|e| format!("Failed to clone TCP stream: {e}"))?;
         let writer = Arc::new(Mutex::new(WriterState {
             stream: writer_stream,
             cipher: Some(send_cipher),
@@ -165,7 +200,7 @@ impl TcpChatManager {
         self.pool.insert(peer_addr, Arc::clone(&writer));
 
         spawn_receiver(
-            stream,
+            reader,
             Some((peer_name.to_string(), peer_addr)),
             Some(recv_cipher),
             self.downloads_dir.clone(),
@@ -234,6 +269,8 @@ impl TcpChatManager {
         let peer_name_owned = peer_name.to_string();
         let identity = self.identity.clone();
         let tofu = Arc::clone(&self.tofu);
+        let registry = Arc::clone(&self.registry);
+        let wan_handle = self.wan_handle.clone();
         let event_tx = self.event_tx.clone();
         let shutdown = Arc::clone(&self.shutdown);
         let filename_ret = filename.clone();
@@ -249,6 +286,8 @@ impl TcpChatManager {
                     peer_addr,
                     &identity,
                     &tofu,
+                    &registry,
+                    wan_handle.as_ref(),
                     &path,
                     &filename,
                     total_size,
@@ -274,7 +313,7 @@ impl TcpChatManager {
         if let Some(writer) = self.pool.remove(peer_addr) {
             let _ = write_frame_locked(&writer, &TcpFrame::new(TcpMessage::Bye));
             if let Ok(guard) = writer.lock() {
-                let _ = guard.stream.shutdown(Shutdown::Both);
+                guard.stream.shutdown_both();
             }
         }
     }
@@ -285,7 +324,7 @@ impl TcpChatManager {
         for writer in self.pool.drain_all() {
             let _ = write_frame_locked(&writer, &TcpFrame::new(TcpMessage::Bye));
             if let Ok(guard) = writer.lock() {
-                let _ = guard.stream.shutdown(Shutdown::Both);
+                guard.stream.shutdown_both();
             }
         }
         if let Some(handle) = self.acceptor_handle.take() {
@@ -294,8 +333,34 @@ impl TcpChatManager {
     }
 }
 
+fn open_transport_pair_with(
+    peer_name: &str,
+    peer_addr: SocketAddr,
+    registry: &Arc<Mutex<PeerRegistry>>,
+    wan_handle: Option<&WanHandle>,
+) -> Result<(PeerReader, PeerWriter), String> {
+    let source = registry
+        .lock()
+        .unwrap()
+        .get_by_addr(peer_addr)
+        .map(|p| p.source);
+
+    if let Some(PeerSource::Wan { peer_id }) = source {
+        let wan = wan_handle.ok_or_else(|| "WAN relay is not configured".to_string())?;
+        return wan.dial_tunnel(&peer_id);
+    }
+
+    let stream = TcpStream::connect_timeout(&peer_addr, Duration::from_secs(3))
+        .map_err(|e| format!("Cannot connect to {peer_name} ({peer_addr}): {e}"))?;
+    let writer_stream = stream
+        .try_clone()
+        .map_err(|e| format!("Failed to clone TCP stream: {e}"))?;
+    Ok((PeerReader::Tcp(stream), PeerWriter::Tcp(writer_stream)))
+}
+
 fn perform_initiator_kex(
-    stream: &mut TcpStream,
+    reader: &mut PeerReader,
+    writer: &mut PeerWriter,
     identity: &NodeIdentity,
     tofu: &Arc<Mutex<TofuStore>>,
     tofu_key: &str,
@@ -304,10 +369,10 @@ fn perform_initiator_kex(
     TcpFrame::new(TcpMessage::KeyExchange {
         payload: kex_payload.to_bytes(),
     })
-    .write_to(stream)
+    .write_to(writer)
     .map_err(|e| format!("Failed to send KeyExchange: {e}"))?;
 
-    let reply = TcpFrame::read_decrypted(stream, None)
+    let reply = TcpFrame::read_decrypted(reader, None)
         .map_err(|e| format!("Failed to read KeyExchange reply: {e}"))?
         .ok_or_else(|| "Peer closed connection during E2EE handshake".to_string())?;
 
@@ -350,6 +415,8 @@ fn run_file_sender(
     peer_addr: SocketAddr,
     identity: &NodeIdentity,
     tofu: &Arc<Mutex<TofuStore>>,
+    registry: &Arc<Mutex<PeerRegistry>>,
+    wan_handle: Option<&WanHandle>,
     path: &Path,
     filename: &str,
     total_size: u64,
@@ -363,26 +430,31 @@ fn run_file_sender(
         serde_json::to_string(&manifest).map_err(|e| format!("Manifest encode error: {e}"))?;
 
     let mut file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
-    let mut stream = TcpStream::connect_timeout(&peer_addr, Duration::from_secs(5))
-        .map_err(|e| format!("Cannot connect to {peer_name} ({peer_addr}): {e}"))?;
+    let (mut reader, mut writer) =
+        open_transport_pair_with(peer_name, peer_addr, registry, wan_handle)?;
 
     TcpFrame::new(TcpMessage::Hello {
         name: my_name.to_string(),
         tcp_port: my_tcp_port,
     })
-    .write_to(&mut stream)
+    .write_to(&mut writer)
     .map_err(|e| format!("Handshake error: {e}"))?;
 
-    let (mut send_cipher, mut recv_cipher, _) =
-        perform_initiator_kex(&mut stream, identity, tofu, &format!("{peer_name}@{peer_addr}"))?;
+    let (mut send_cipher, mut recv_cipher, _) = perform_initiator_kex(
+        &mut reader,
+        &mut writer,
+        identity,
+        tofu,
+        &format!("{peer_name}@{peer_addr}"),
+    )?;
 
     TcpFrame::new(TcpMessage::FileManifest {
         json: manifest_json,
     })
-    .write_encrypted(&mut stream, &mut send_cipher)
+    .write_encrypted(&mut writer, &mut send_cipher)
     .map_err(|e| format!("Failed to send file manifest: {e}"))?;
 
-    let bitmap_frame = TcpFrame::read_decrypted(&mut stream, Some(&mut recv_cipher))
+    let bitmap_frame = TcpFrame::read_decrypted(&mut reader, Some(&mut recv_cipher))
         .map_err(|e| format!("Failed to read resume bitmap: {e}"))?
         .ok_or_else(|| "Receiver closed before sending resume bitmap".to_string())?;
 
@@ -423,10 +495,10 @@ fn run_file_sender(
                 index: chunk_idx,
                 data: buf[..chunk_len].to_vec(),
             })
-            .write_encrypted(&mut stream, &mut send_cipher)
+            .write_encrypted(&mut writer, &mut send_cipher)
             .map_err(|e| format!("Transfer interrupted: {e}"))?;
 
-            let ack_frame = TcpFrame::read_decrypted(&mut stream, Some(&mut recv_cipher))
+            let ack_frame = TcpFrame::read_decrypted(&mut reader, Some(&mut recv_cipher))
                 .map_err(|e| format!("Failed reading chunk ACK: {e}"))?
                 .ok_or_else(|| "Connection closed while awaiting chunk ACK".to_string())?;
 
@@ -460,9 +532,9 @@ fn run_file_sender(
     }
 
     TcpFrame::new(TcpMessage::FileEnd)
-        .write_encrypted(&mut stream, &mut send_cipher)
+        .write_encrypted(&mut writer, &mut send_cipher)
         .map_err(|e| format!("Failed to finalize transfer: {e}"))?;
-    let _ = stream.shutdown(Shutdown::Both);
+    writer.shutdown_both();
 
     let _ = event_tx.send(AppEvent::TransferCompleted {
         id,
@@ -670,11 +742,11 @@ fn spawn_acceptor(
                         let _ = stream.set_nonblocking(false);
                         if let Ok(writer_stream) = stream.try_clone() {
                             let writer = Arc::new(Mutex::new(WriterState {
-                                stream: writer_stream,
+                                stream: PeerWriter::Tcp(writer_stream),
                                 cipher: None,
                             }));
                             spawn_receiver(
-                                stream,
+                                PeerReader::Tcp(stream),
                                 None,
                                 None,
                                 downloads_dir.clone(),
@@ -699,8 +771,48 @@ fn spawn_acceptor(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_wan_acceptor(
+    incoming_rx: mpsc::Receiver<IncomingWanTunnel>,
+    downloads_dir: PathBuf,
+    identity: NodeIdentity,
+    tofu: Arc<Mutex<TofuStore>>,
+    pool: ConnectionPool,
+    chat_state: Arc<Mutex<ChatState>>,
+    event_tx: mpsc::Sender<AppEvent>,
+    shutdown: Arc<AtomicBool>,
+) {
+    thread::Builder::new()
+        .name("wan-acceptor".into())
+        .spawn(move || {
+            while let Ok(tunnel) = incoming_rx.recv() {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let writer = Arc::new(Mutex::new(WriterState {
+                    stream: tunnel.writer,
+                    cipher: None,
+                }));
+                spawn_receiver(
+                    tunnel.reader,
+                    Some((tunnel.peer_name, tunnel.peer_addr)),
+                    None,
+                    downloads_dir.clone(),
+                    identity.clone(),
+                    Arc::clone(&tofu),
+                    writer,
+                    pool.clone(),
+                    Arc::clone(&chat_state),
+                    event_tx.clone(),
+                    Arc::clone(&shutdown),
+                );
+            }
+        })
+        .expect("failed to spawn wan-acceptor thread");
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_receiver(
-    mut stream: TcpStream,
+    mut stream: PeerReader,
     initial_peer: Option<(String, SocketAddr)>,
     initial_recv_cipher: Option<RecvCipher>,
     downloads_dir: PathBuf,
@@ -712,7 +824,7 @@ fn spawn_receiver(
     event_tx: mpsc::Sender<AppEvent>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let remote_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let remote_ip = stream.remote_ip();
 
     thread::Builder::new()
         .name("tcp-receiver".into())
@@ -732,6 +844,8 @@ fn spawn_receiver(
                                 let canonical_addr = SocketAddr::new(ip, tcp_port);
                                 peer_identity = Some((name, canonical_addr));
                                 pool.insert_if_absent(canonical_addr, Arc::clone(&writer));
+                            } else if let Some((_, addr)) = &peer_identity {
+                                pool.insert_if_absent(*addr, Arc::clone(&writer));
                             }
                         }
                         TcpMessage::KeyExchange { payload } => {
@@ -1045,14 +1159,17 @@ fn spawn_receiver(
 
 fn resolve_peer_id(
     peer_identity: &Option<(String, SocketAddr)>,
-    stream: &TcpStream,
+    reader: &PeerReader,
 ) -> (String, SocketAddr) {
     match peer_identity {
         Some((n, a)) => (n.clone(), *a),
         None => {
-            let fallback = stream
-                .peer_addr()
-                .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+            let fallback = match reader {
+                PeerReader::Tcp(s) => s
+                    .peer_addr()
+                    .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap()),
+                PeerReader::Tunnel { .. } => "0.0.0.0:0".parse().unwrap(),
+            };
             (fallback.to_string(), fallback)
         }
     }
@@ -1091,12 +1208,18 @@ mod tests {
         let (tx_a, rx_a) = mpsc::channel();
         let (tx_b, rx_b) = mpsc::channel();
 
+        let reg_a = Arc::new(Mutex::new(PeerRegistry::new()));
+        let reg_b = Arc::new(Mutex::new(PeerRegistry::new()));
+
         let mgr_a = TcpChatManager::start(
             "Quan".into(),
             port_a,
             dl_a.clone(),
             NodeIdentity::generate_ephemeral(),
             Arc::new(Mutex::new(TofuStore::in_memory())),
+            reg_a,
+            None,
+            None,
             Arc::clone(&state_a),
             tx_a,
         )
@@ -1107,6 +1230,9 @@ mod tests {
             dl_b.clone(),
             NodeIdentity::generate_ephemeral(),
             Arc::new(Mutex::new(TofuStore::in_memory())),
+            reg_b,
+            None,
+            None,
             Arc::clone(&state_b),
             tx_b,
         )
@@ -1178,12 +1304,18 @@ mod tests {
         let (tx_a, rx_a) = mpsc::channel();
         let (tx_b, rx_b) = mpsc::channel();
 
+        let reg_a = Arc::new(Mutex::new(PeerRegistry::new()));
+        let reg_b = Arc::new(Mutex::new(PeerRegistry::new()));
+
         let mgr_a = TcpChatManager::start(
             "Quan".into(),
             port_a,
             dl_a,
             NodeIdentity::generate_ephemeral(),
             Arc::new(Mutex::new(TofuStore::in_memory())),
+            reg_a,
+            None,
+            None,
             Arc::clone(&state_a),
             tx_a,
         )
@@ -1194,6 +1326,9 @@ mod tests {
             dl_b.clone(),
             NodeIdentity::generate_ephemeral(),
             Arc::new(Mutex::new(TofuStore::in_memory())),
+            reg_b,
+            None,
+            None,
             Arc::clone(&state_b),
             tx_b,
         )

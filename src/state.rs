@@ -1,19 +1,28 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::protocol::relay::WanPeerInfo;
 use crate::protocol::udp::PeerStatus;
 use crate::storage::history::{HistoryRecord, HistoryStore, MessageKind};
 
 const MAX_LOADED_HISTORY: usize = 200;
 
+/// Transport origin of a discovered peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerSource {
+    Lan,
+    Wan { peer_id: String },
+}
+
 /// Information tracked for each discovered online peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub name: String,
-    /// TCP socket address (`ip:tcp_port`) used to open chat/file connections.
+    /// TCP socket address (`ip:tcp_port`) or synthetic CGNAT address for WAN peers.
     pub addr: SocketAddr,
     pub status: PeerStatus,
+    pub source: PeerSource,
     pub last_seen: Instant,
 }
 
@@ -137,18 +146,76 @@ impl PeerRegistry {
             name,
             addr,
             status,
+            source: PeerSource::Lan,
             last_seen: now,
         };
         self.peers.insert(addr, info.clone());
         Some(DiscoveryEvent::PeerOnline(info))
     }
 
-    /// Removes peers whose last heartbeat is older than `timeout` and returns them.
+    /// Synchronizes WAN peers reported by the WebSocket Relay Server.
+    pub fn sync_wan_peers(&mut self, wan_peers: &[WanPeerInfo]) -> Vec<DiscoveryEvent> {
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut active_wan_addrs = HashSet::new();
+
+        for wp in wan_peers {
+            let addr = wan_synthetic_addr(&wp.peer_id);
+            active_wan_addrs.insert(addr);
+            let status = if wp.status.eq_ignore_ascii_case("away") {
+                PeerStatus::Away
+            } else {
+                PeerStatus::Online
+            };
+
+            if let Some(existing) = self.peers.get_mut(&addr) {
+                let changed = existing.status != status || existing.name != wp.name;
+                existing.name = wp.name.clone();
+                existing.status = status;
+                existing.last_seen = now;
+                if changed {
+                    events.push(DiscoveryEvent::PeerStatusChanged(existing.clone()));
+                }
+            } else {
+                let info = PeerInfo {
+                    name: wp.name.clone(),
+                    addr,
+                    status,
+                    source: PeerSource::Wan {
+                        peer_id: wp.peer_id.clone(),
+                    },
+                    last_seen: now,
+                };
+                self.peers.insert(addr, info.clone());
+                events.push(DiscoveryEvent::PeerOnline(info));
+            }
+        }
+
+        let gone: Vec<SocketAddr> = self
+            .peers
+            .iter()
+            .filter(|(addr, info)| {
+                matches!(info.source, PeerSource::Wan { .. }) && !active_wan_addrs.contains(addr)
+            })
+            .map(|(addr, _)| *addr)
+            .collect();
+
+        for addr in gone {
+            if let Some(info) = self.peers.remove(&addr) {
+                events.push(DiscoveryEvent::PeerOffline(info));
+            }
+        }
+        events
+    }
+
+    /// Removes LAN peers whose last heartbeat is older than `timeout` and returns them.
     pub fn remove_expired(&mut self, timeout: Duration, now: Instant) -> Vec<PeerInfo> {
         let expired_addrs: Vec<SocketAddr> = self
             .peers
             .iter()
-            .filter(|(_, info)| now.duration_since(info.last_seen) >= timeout)
+            .filter(|(_, info)| {
+                info.source == PeerSource::Lan && now.duration_since(info.last_seen) >= timeout
+            })
             .map(|(addr, _)| *addr)
             .collect();
 
@@ -183,6 +250,24 @@ impl PeerRegistry {
             .into_iter()
             .find(|p| p.name.eq_ignore_ascii_case(trimmed))
     }
+
+    pub fn get_by_addr(&self, addr: SocketAddr) -> Option<PeerInfo> {
+        self.peers.get(&addr).cloned()
+    }
+}
+
+/// Maps a WAN `peer_id` deterministically into `100.64.0.0/10` so it never collides with LAN IPs.
+pub fn wan_synthetic_addr(peer_id: &str) -> SocketAddr {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in peer_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let b1 = 64 | (((h >> 8) as u8) & 0x3F);
+    let b2 = (h >> 16) as u8;
+    let b3 = (h >> 24) as u8;
+    let port = 40000 + ((h >> 32) as u16 % 20000);
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, b1, b2, b3)), port)
 }
 
 /// Manages the active chat partner, per-peer message history, and unread counts.

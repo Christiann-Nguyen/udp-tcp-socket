@@ -10,7 +10,7 @@ use ratatui::Frame;
 
 use crate::config::AppConfig;
 use crate::protocol::udp::PeerStatus;
-use crate::state::{ChatMessage, PeerInfo, TransferDirection};
+use crate::state::{ChatMessage, PeerInfo, PeerSource, TransferDirection};
 use crate::storage::history::MessageKind;
 use crate::ui::file_picker::FilePickerState;
 use crate::ui::input::InputBuffer;
@@ -277,6 +277,16 @@ fn draw_peers_pane(frame: &mut Frame, area: Rect, snap: &RenderSnapshot<'_>) {
                     } else {
                         Style::default().fg(Color::White)
                     },
+                ),
+                Span::styled(
+                    match &peer.source {
+                        PeerSource::Lan => " [LAN]",
+                        PeerSource::Wan { .. } => " [WAN]",
+                    },
+                    Style::default().fg(match &peer.source {
+                        PeerSource::Lan => Color::DarkGray,
+                        PeerSource::Wan { .. } => Color::Blue,
+                    }),
                 ),
             ];
             if unread > 0 {

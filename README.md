@@ -4,7 +4,7 @@
 
 ---
 
-## Tính năng chính (Giai đoạn 1)
+## Tính năng chính
 
 - **UDP Peer Discovery (`port 9999`)**:
   - Tự động broadcast gói presence mỗi **3 giây** và lắng nghe peer cùng mạng.
@@ -15,7 +15,7 @@
   - Hỗ trợ nhắn tin 2 chiều thời gian thực với nhiều peer; tin nhắn từ peer khác được đếm `unread` và thông báo ngay.
 - **Concurrent File Transfer (`/send <file>`)**:
   - Gửi file theo chunk **64 KiB** trên luồng TCP riêng (`file-sender`), không chặn luồng chat.
-  - **Giai đoạn 2**: Kiểm tra toàn vẹn từng chunk & toàn file bằng **BLAKE3**, lưu trạng thái `.part` + `.state.json` để **truyền lại thông minh (Smart Resume)** khi rớt mạng và tự động retry chunk lỗi (`ACK/NACK`).
+  - Kiểm tra toàn vẹn từng chunk & toàn file bằng **BLAKE3**, lưu trạng thái `.part` + `.state.json` để **truyền lại thông minh (Smart Resume)** khi rớt mạng và tự động retry chunk lỗi (`ACK/NACK`).
 - **Bảo mật đầu cuối E2EE (Giai đoạn 2)**:
   - Định danh **Ed25519** (TOFU `known_peers.json`), trao đổi khóa **X25519 + HKDF-SHA256**, mã hóa mọi frame bằng **ChaCha20-Poly1305**.
 - **Terminal Dashboard (`ratatui` + `crossterm`)**:
@@ -61,6 +61,28 @@ Trên mỗi máy, chạy:
 ```bash
 cargo run -- --name <TenCuaBan> --port 5000
 ```
+
+### 3. Chạy khác mạng (WAN — Wi-Fi trường ↔ 4G) qua Cloudflare Tunnel
+**Trên máy Windows (đã cài `cloudflared`):**
+1. Chạy WebSocket Relay Server (mặc định port `8080`):
+   ```powershell
+   cargo run --bin relay_server -- --port 8080
+   ```
+2. Mở Cloudflare Tunnel trỏ vào `http://localhost:8080` (hoặc dùng tên miền Cloudflare cố định của bạn):
+   ```powershell
+   cloudflared tunnel --url http://localhost:8080
+   ```
+   *(Lấy URL dạng `https://xxxx.trycloudflare.com`, đổi `https://` thành `wss://`)*.
+3. Chạy app chat trên Windows:
+   ```powershell
+   cargo run -- --name WinPeer --port 5000 --relay wss://xxxx.trycloudflare.com --room nhom1
+   ```
+
+**Trên máy Ubuntu (không cần cài `cloudflared`):**
+```bash
+cargo run -- --name UbuntuPeer --port 5000 --relay wss://xxxx.trycloudflare.com --room nhom1
+```
+*(Mọi tin nhắn chat và file truyền qua Relay vẫn được mã hóa E2EE `ChaCha20-Poly1305` và kiểm tra toàn vẹn `BLAKE3`)*.
 
 ---
 

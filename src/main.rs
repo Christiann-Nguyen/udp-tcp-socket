@@ -13,6 +13,7 @@ use config::AppConfig;
 use crypto::identity::{NodeIdentity, TofuStore};
 use net::discovery::start_discovery;
 use net::tcp::TcpChatManager;
+use net::wan::{start_wan_client, IncomingWanTunnel, WanHandle};
 use state::{AppEvent, ChatState, PeerRegistry};
 use storage::history::{sanitize_component, HistoryStore};
 
@@ -68,6 +69,25 @@ fn main() {
         "[E2EE] Identity fingerprint: {my_fingerprint}"
     )));
 
+    let (wan_handle, wan_incoming_rx): (
+        Option<WanHandle>,
+        Option<mpsc::Receiver<IncomingWanTunnel>>,
+    ) = if let Some(relay_url) = config.relay_url.clone() {
+        let (in_tx, in_rx) = mpsc::channel();
+        let handle = start_wan_client(
+            relay_url,
+            my_fingerprint.clone(),
+            config.name.clone(),
+            config.room.clone(),
+            Arc::clone(&registry),
+            event_tx.clone(),
+            in_tx,
+        );
+        (Some(handle), Some(in_rx))
+    } else {
+        (None, None)
+    };
+
     let node_downloads_dir = config.downloads_dir.join(format!(
         "{}_{}",
         sanitize_component(&config.name),
@@ -80,12 +100,18 @@ fn main() {
         node_downloads_dir,
         identity,
         tofu,
+        Arc::clone(&registry),
+        wan_handle.clone(),
+        wan_incoming_rx,
         Arc::clone(&chat_state),
         event_tx,
     ) {
         Ok(mgr) => mgr,
         Err(err) => {
             eprintln!("Failed to start TCP listener on port {}: {err}", config.tcp_port);
+            if let Some(wan) = wan_handle {
+                wan.stop();
+            }
             discovery.stop();
             std::process::exit(1);
         }
@@ -96,12 +122,16 @@ fn main() {
         &registry,
         &chat_state,
         &discovery,
+        wan_handle.as_ref(),
         &tcp_mgr,
         event_rx,
     ) {
         eprintln!("Terminal UI error: {err}");
     }
 
+    if let Some(wan) = wan_handle {
+        wan.stop();
+    }
     tcp_mgr.stop();
     discovery.stop();
 }

@@ -46,13 +46,14 @@ pub fn start_discovery(
     event_tx: mpsc::Sender<AppEvent>,
 ) -> std::io::Result<DiscoveryHandle> {
     let listener_socket = bind_reusable_udp(config.udp_port)?;
-    let broadcaster_socket = create_broadcast_udp()?;
+    let local_ip = detect_local_ip();
+    let bind_ip = if config.local_only { None } else { local_ip };
+    let broadcaster_socket = create_broadcast_udp(bind_ip)?;
 
     let status = Arc::new((Mutex::new(PeerStatus::Online), Condvar::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let local_ip = detect_local_ip();
 
-    let broadcast_target = broadcast_addr(config.udp_port, config.local_only);
+    let broadcast_target = broadcast_addr(config.udp_port, config.local_only, config.broadcast_ip);
 
     let b_handle = spawn_broadcaster(
         broadcaster_socket,
@@ -95,13 +96,20 @@ fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
     Ok(std_socket)
 }
 
-fn create_broadcast_udp() -> std::io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
+fn create_broadcast_udp(bind_ip: Option<IpAddr>) -> std::io::Result<UdpSocket> {
+    let socket = match bind_ip {
+        Some(IpAddr::V4(ip)) => UdpSocket::bind(SocketAddrV4::new(ip, 0))
+            .or_else(|_| UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))?,
+        _ => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?,
+    };
     socket.set_broadcast(true)?;
     Ok(socket)
 }
 
-fn broadcast_addr(udp_port: u16, local_only: bool) -> SocketAddr {
+fn broadcast_addr(udp_port: u16, local_only: bool, override_ip: Option<Ipv4Addr>) -> SocketAddr {
+    if let Some(ip) = override_ip {
+        return SocketAddr::V4(SocketAddrV4::new(ip, udp_port));
+    }
     #[cfg(unix)]
     let ip = if local_only {
         Ipv4Addr::new(127, 255, 255, 255)
@@ -232,7 +240,7 @@ mod tests {
         s1.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         s2.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
 
-        let sender = create_broadcast_udp().unwrap();
+        let sender = create_broadcast_udp(None).unwrap();
         let pkt = PresencePacket {
             name: "Probe".into(),
             tcp_port: 5555,
@@ -241,7 +249,7 @@ mod tests {
         .encode()
         .unwrap();
 
-        sender.send_to(&pkt, broadcast_addr(port, false)).unwrap();
+        sender.send_to(&pkt, broadcast_addr(port, false, None)).unwrap();
 
         let mut b1 = [0u8; 64];
         let mut b2 = [0u8; 64];

@@ -2,6 +2,7 @@
 name = "udp_tcp_socket"
 version = "0.1.0"
 edition = "2024"
+default-run = "udp_tcp_socket"
 
 [dependencies]
 blake3 = "1"
@@ -9,12 +10,16 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = "0.28"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 rand = "0.8"
 ratatui = "0.29"
+rustls = { version = "0.23", features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }

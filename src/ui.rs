@@ -19,6 +19,7 @@ use ratatui::Terminal;
 use crate::config::AppConfig;
 use crate::net::discovery::DiscoveryHandle;
 use crate::net::tcp::TcpChatManager;
+use crate::net::wan::WanHandle;
 use crate::protocol::udp::PeerStatus;
 use crate::state::{AppEvent, ChatState, DiscoveryEvent, PeerRegistry, TransferDirection};
 use crate::ui::file_picker::{complete_path_prefix, FilePickerState};
@@ -72,6 +73,7 @@ pub fn run_tui(
     registry: &Arc<Mutex<PeerRegistry>>,
     chat_state: &Arc<Mutex<ChatState>>,
     discovery: &DiscoveryHandle,
+    wan_handle: Option<&WanHandle>,
     tcp_mgr: &TcpChatManager,
     event_rx: mpsc::Receiver<AppEvent>,
 ) -> io::Result<()> {
@@ -121,6 +123,7 @@ pub fn run_tui(
                     registry,
                     chat_state,
                     discovery,
+                    wan_handle,
                     tcp_mgr,
                     &mut ui,
                 );
@@ -249,12 +252,14 @@ fn drain_network_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_key_event(
     key: KeyEvent,
     config: &AppConfig,
     registry: &Arc<Mutex<PeerRegistry>>,
     chat_state: &Arc<Mutex<ChatState>>,
     discovery: &DiscoveryHandle,
+    wan_handle: Option<&WanHandle>,
     tcp_mgr: &TcpChatManager,
     ui: &mut UiState,
 ) -> bool {
@@ -315,7 +320,16 @@ fn handle_key_event(
         return handle_peers_focus_key(key.code, config, registry, chat_state, tcp_mgr, ui);
     }
 
-    handle_input_focus_key(key.code, config, registry, chat_state, discovery, tcp_mgr, ui)
+    handle_input_focus_key(
+        key.code,
+        config,
+        registry,
+        chat_state,
+        discovery,
+        wan_handle,
+        tcp_mgr,
+        ui,
+    )
 }
 
 fn handle_peers_focus_key(
@@ -353,12 +367,14 @@ fn handle_peers_focus_key(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_input_focus_key(
     code: KeyCode,
     config: &AppConfig,
     registry: &Arc<Mutex<PeerRegistry>>,
     chat_state: &Arc<Mutex<ChatState>>,
     discovery: &DiscoveryHandle,
+    wan_handle: Option<&WanHandle>,
     tcp_mgr: &TcpChatManager,
     ui: &mut UiState,
 ) -> bool {
@@ -408,6 +424,7 @@ fn handle_input_focus_key(
                 registry,
                 chat_state,
                 discovery,
+                wan_handle,
                 tcp_mgr,
                 ui,
             );
@@ -417,6 +434,7 @@ fn handle_input_focus_key(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_line(
     raw_line: &str,
     trimmed: &str,
@@ -424,6 +442,7 @@ fn dispatch_line(
     registry: &Arc<Mutex<PeerRegistry>>,
     chat_state: &Arc<Mutex<ChatState>>,
     discovery: &DiscoveryHandle,
+    wan_handle: Option<&WanHandle>,
     tcp_mgr: &TcpChatManager,
     ui: &mut UiState,
 ) -> bool {
@@ -437,7 +456,7 @@ fn dispatch_line(
             "chat" => cmd_chat(arg, config, registry, chat_state, tcp_mgr, ui),
             "send" => cmd_send(arg, chat_state, tcp_mgr, ui),
             "leave" => cmd_leave(config, chat_state, tcp_mgr, ui),
-            "status" => cmd_status(arg, discovery, ui),
+            "status" => cmd_status(arg, discovery, wan_handle, ui),
             "help" => cmd_help(ui),
             "quit" => return true,
             _ => ui.push_log("[?] Unknown command. Type /help for available commands."),
@@ -627,15 +646,26 @@ fn cmd_leave(
     }
 }
 
-fn cmd_status(arg: &str, discovery: &DiscoveryHandle, ui: &mut UiState) {
+fn cmd_status(
+    arg: &str,
+    discovery: &DiscoveryHandle,
+    wan_handle: Option<&WanHandle>,
+    ui: &mut UiState,
+) {
     match arg {
         "online" => {
             discovery.set_status(PeerStatus::Online);
+            if let Some(wan) = wan_handle {
+                wan.update_status(PeerStatus::Online);
+            }
             ui.my_status = PeerStatus::Online;
             ui.push_log("[*] Status set to online");
         }
         "away" => {
             discovery.set_status(PeerStatus::Away);
+            if let Some(wan) = wan_handle {
+                wan.update_status(PeerStatus::Away);
+            }
             ui.my_status = PeerStatus::Away;
             ui.push_log("[*] Status set to away");
         }
