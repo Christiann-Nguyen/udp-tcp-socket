@@ -80,8 +80,7 @@ pub fn start_wan_client(
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_cloned = Arc::clone(&shutdown);
 
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let handle = thread::Builder::new()
         .name("wan-relay-client".into())
