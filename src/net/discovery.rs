@@ -59,9 +59,11 @@ pub fn start_discovery(
         broadcaster_socket,
         config.name.clone(),
         config.tcp_port,
+        config.udp_port,
         broadcast_target,
         Arc::clone(&status),
         Arc::clone(&shutdown),
+        event_tx.clone(),
     );
 
     let l_handle = spawn_listener(
@@ -143,19 +145,25 @@ fn is_self_packet(
     sender_ip.is_loopback() || local_ip == Some(sender_ip)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_broadcaster(
     socket: UdpSocket,
     name: String,
     tcp_port: u16,
+    udp_port: u16,
     target: SocketAddr,
     status: Arc<(Mutex<PeerStatus>, Condvar)>,
     shutdown: Arc<AtomicBool>,
+    event_tx: mpsc::Sender<AppEvent>,
 ) -> JoinHandle<()> {
+    let fallback_socket = create_broadcast_udp(None).ok();
+
     thread::Builder::new()
         .name("udp-broadcaster".into())
         .spawn(move || {
             let interval = Duration::from_secs(BROADCAST_INTERVAL_SECS);
             let (lock, cvar) = &*status;
+            let mut reported_error = false;
 
             while !shutdown.load(Ordering::SeqCst) {
                 let current_status = *lock.lock().unwrap();
@@ -166,8 +174,27 @@ fn spawn_broadcaster(
                 };
 
                 if let Ok(bytes) = packet.encode() {
-                    if let Err(err) = socket.send_to(&bytes, target) {
-                        eprintln!("[udp-broadcaster] send_to({target}) error: {err}");
+                    let res = socket.send_to(&bytes, target).or_else(|_| {
+                        if let Some(fb) = &fallback_socket {
+                            fb.send_to(&bytes, target).or_else(|_| {
+                                let local_fb =
+                                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, udp_port));
+                                fb.send_to(&bytes, local_fb)
+                            })
+                        } else {
+                            Err(std::io::Error::other("no broadcast socket"))
+                        }
+                    });
+
+                    match res {
+                        Ok(_) => reported_error = false,
+                        Err(err) if !reported_error => {
+                            reported_error = true;
+                            let _ = event_tx.send(AppEvent::SystemNotice(format!(
+                                "[!] UDP broadcast ({target}) failed: {err}. Try --broadcast <subnet_ip>"
+                            )));
+                        }
+                        Err(_) => {}
                     }
                 }
 
